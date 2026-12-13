@@ -111,11 +111,23 @@ body > #app > * {
   transition: none;
 }
 
+.backgroundCreditLayer {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  pointer-events: none;
+  opacity: 1;
+  transform: translate3d(0, 0, 0);
+  will-change: transform, opacity;
+  transition:
+    opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.04s,
+    transform 0.42s cubic-bezier(0.22, 1, 0.36, 1) 0.04s;
+}
+
 .backgroundCredit {
   position: absolute;
   display: inline-flex;
   align-items: center;
-  z-index: 3;
   right: 1.25rem;
   bottom: calc(20vh + 4.25rem);
   background-color: rgba(0, 0, 0, 0.5);
@@ -310,7 +322,15 @@ body.lowend.video-theme-active .videoBackgroundBlur {
   font-weight: bold;
   background-color: rgba(255, 228, 251, 0.9);
   box-shadow: 0 0 0.75rem 0.75rem rgba(255, 228, 251, 0.9);
-  transition: all 0.2s;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: left top;
+  will-change: transform, opacity;
+  transition:
+    opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1) 0s,
+    transform 0.4s cubic-bezier(0.22, 1, 0.36, 1) 0s,
+    background-color 0.2s ease,
+    box-shadow 0.2s ease;
 }
 
 #mainTitle:hover {
@@ -345,7 +365,14 @@ body.lowend.video-theme-active .videoBackgroundBlur {
   background-color: rgba(255, 255, 255, 0.7);
   font-size: 0.75rem;
   cursor: pointer;
-  transition: background-color 0.1s;
+  opacity: 1;
+  transform: translate3d(0, 0, 0) scale(1);
+  transform-origin: left top;
+  will-change: transform, opacity;
+  transition:
+    opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1) 0.06s,
+    transform 0.44s cubic-bezier(0.22, 1, 0.36, 1) 0.06s,
+    background-color 0.15s ease;
 }
 
 .mainTitleUnder:hover {
@@ -1075,11 +1102,46 @@ body.lowend.video-theme-active .videoBackgroundBlur {
   animation: none !important;
 }
 
+body.clean-mode #mainTitle {
+  opacity: 0;
+  transform: translate3d(-1.35rem, -0.35rem, 0) scale(0.95);
+  pointer-events: none;
+  transition:
+    opacity 0.52s cubic-bezier(0.4, 0, 0.2, 1) 0.07s,
+    transform 0.56s cubic-bezier(0.4, 0, 0.2, 1) 0.07s,
+    background-color 0.2s ease,
+    box-shadow 0.2s ease;
+}
+
+body.clean-mode .mainTitleUnder {
+  opacity: 0;
+  transform: translate3d(-1.5rem, -0.25rem, 0) scale(0.95);
+  pointer-events: none;
+  transition:
+    opacity 0.46s cubic-bezier(0.4, 0, 0.2, 1) 0s,
+    transform 0.5s cubic-bezier(0.4, 0, 0.2, 1) 0s,
+    background-color 0.15s ease;
+}
+
+body.clean-mode .backgroundCreditLayer {
+  opacity: 0;
+  transform: translate3d(1.35rem, 0, 0);
+  transition:
+    opacity 0.48s cubic-bezier(0.4, 0, 0.2, 1) 0.03s,
+    transform 0.52s cubic-bezier(0.4, 0, 0.2, 1) 0.03s;
+}
+
+html:has(body.clean-mode),
+body.clean-mode,
+body.clean-mode * {
+  cursor: none !important;
+}
+
 body.video-focus #header,
 body.video-focus .siteLegalLinks,
 body.video-focus #popups,
 body.video-focus .img-viewer-overlay,
-body.video-focus .backgroundCredit {
+body.video-focus .backgroundCreditLayer {
   visibility: hidden !important;
   pointer-events: none !important;
 }

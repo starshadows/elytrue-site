@@ -29,18 +29,20 @@ const current = computed(() =>
       </div>
     </template>
 
-    <span
-      v-if="current"
-      :key="current.id"
-      class="backgroundCredit"
-      :data-theme-id="themeState.theme"
-      :data-background-id="current.id"
-    >
-      <span class="backgroundCreditText">
-        <span class="ui zh">{{ current.credit.zh }}</span>
-        <span class="ui en">{{ current.credit.en }}</span>
+    <div class="backgroundCreditLayer">
+      <span
+        v-if="current"
+        :key="current.id"
+        class="backgroundCredit"
+        :data-theme-id="themeState.theme"
+        :data-background-id="current.id"
+      >
+        <span class="backgroundCreditText">
+          <span class="ui zh">{{ current.credit.zh }}</span>
+          <span class="ui en">{{ current.credit.en }}</span>
+        </span>
       </span>
-    </span>
+    </div>
     <div class="videoBackgroundBlur" aria-hidden="true"></div>
     <BackgroundCaptions
       v-if="!Settings.hideBackgroundCaptions && !themeState.activeVideo"

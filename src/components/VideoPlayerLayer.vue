@@ -41,19 +41,64 @@ const fullscreenActive = computed(
     Boolean(getFullscreenElement()),
 )
 const controlsVisible = ref(true)
-const errorMessage = ref('')
+const autoplayMutedFallback = ref(false)
+const buffering = ref(false)
+const errorMessage = ref<{ zh: string; en: string } | null>(null)
 let hls: Hls | undefined
 let loadVersion = 0
 let autoplayAttempted = false
 let controlsTimer: number | undefined
+let bufferingTimer: number | undefined
+let clickToggleTimer: number | undefined
+let suppressNextVideoClick = false
+let lastProgressPersistAt = 0
+let lastObservedPlaybackTime = -1
 let keyboardFocusActive = false
 let loadedThemeId = ''
 let restoredProgressThemeId = ''
 let mobileFullscreenKind: 'standard' | 'webkit' | undefined
 
 const VIDEO_PROGRESS_STORAGE_KEY = 'elytrue.video-progress:v1'
+const VIDEO_PROGRESS_PERSIST_INTERVAL_MS = 2_000
+const VIDEO_BUFFERING_DELAY_MS = 250
+const VIDEO_CLICK_TOGGLE_DELAY_MS = 220
+const VIDEO_SEEK_STEP_SECONDS = 5
 const VIDEO_HISTORY_STATE_KEY = 'elytrue-video-open'
 let videoHistoryPushed = false
+
+const HEVC_4K_CODEC_PROBES = [
+  'video/mp4; codecs="hvc1.2.4.L153.B0"',
+  'video/mp4; codecs="hvc1.2.4.L150.B0"',
+  'video/mp4; codecs="hev1.2.4.L153.B0"',
+] as const
+
+const HEVC_8BIT_CODEC_PROBES = [
+  'video/mp4; codecs="hvc1.1.6.L93.B0"',
+  'video/mp4; codecs="hev1.1.6.L93.B0"',
+] as const
+
+const ERROR_MESSAGES = {
+  hlsUnsupported: {
+    zh: '当前浏览器不支持 HLS 视频播放',
+    en: 'This browser does not support HLS video playback.',
+  },
+  hevc4kUnsupported: {
+    zh: '当前浏览器不支持 4K HEVC 视频解码，建议使用 Chrome、Edge 或 Safari 观看',
+    en: 'This browser does not support 4K HEVC playback. Try Chrome, Edge, or Safari.',
+  },
+  hevcUnsupported: {
+    zh: '当前浏览器不支持 HEVC 视频解码，建议使用 Chrome、Edge 或 Safari 观看',
+    en: 'This browser does not support HEVC playback. Try Chrome, Edge, or Safari.',
+  },
+  loadFailed: {
+    zh: '视频加载失败，请稍后重试',
+    en: 'Failed to load video. Please try again later.',
+  },
+  playerLoadFailed: {
+    zh: '视频播放器加载失败',
+    en: 'Failed to initialize the video player.',
+  },
+} as const
 
 type FullscreenDocument = Document & {
   webkitFullscreenElement?: Element
@@ -142,10 +187,18 @@ function readVideoProgress(themeId: string): number | undefined {
   }
 }
 
-function persistCurrentVideoProgress(): void {
+function persistCurrentVideoProgress(force = false): void {
   const element = video.value
   if (!element || !loadedThemeId || !Number.isFinite(element.currentTime))
     return
+  const now = performance.now()
+  if (
+    !force &&
+    lastProgressPersistAt > 0 &&
+    now - lastProgressPersistAt < VIDEO_PROGRESS_PERSIST_INTERVAL_MS
+  ) {
+    return
+  }
   try {
     const stored = JSON.parse(
       window.localStorage.getItem(VIDEO_PROGRESS_STORAGE_KEY) || '{}',
@@ -155,9 +208,14 @@ function persistCurrentVideoProgress(): void {
       VIDEO_PROGRESS_STORAGE_KEY,
       JSON.stringify(stored),
     )
+    lastProgressPersistAt = now
   } catch {
     // Playback persistence must never interrupt video controls.
   }
+}
+
+function handlePageHide(): void {
+  persistCurrentVideoProgress(true)
 }
 
 const activeTheme = computed<VideoTheme | undefined>(() =>
@@ -181,10 +239,71 @@ function syncBodyMode(): void {
   )
 }
 
+function clearBuffering(): void {
+  if (bufferingTimer !== undefined) {
+    window.clearTimeout(bufferingTimer)
+    bufferingTimer = undefined
+  }
+  buffering.value = false
+}
+
+function isVideoActuallyBuffering(): boolean {
+  const element = video.value
+  if (!element || !activeTheme.value || errorMessage.value) return false
+  if (element.ended) return false
+  if (element.seeking) return element.readyState < 3
+  if (element.paused) return !autoplayAttempted && element.readyState < 3
+  return element.readyState < 3
+}
+
+function scheduleBufferingShow(): void {
+  if (errorMessage.value || buffering.value || bufferingTimer !== undefined)
+    return
+  bufferingTimer = window.setTimeout(() => {
+    bufferingTimer = undefined
+    if (isVideoActuallyBuffering()) buffering.value = true
+  }, VIDEO_BUFFERING_DELAY_MS)
+}
+
+function clearClickToggleTimer(): void {
+  if (clickToggleTimer === undefined) return
+  window.clearTimeout(clickToggleTimer)
+  clickToggleTimer = undefined
+}
+
+function supportsThemeHevc(theme: VideoTheme | undefined): boolean | undefined {
+  const probes =
+    theme?.id === 'birthday-video'
+      ? HEVC_8BIT_CODEC_PROBES
+      : HEVC_4K_CODEC_PROBES
+  if (
+    typeof MediaSource !== 'undefined' &&
+    typeof MediaSource.isTypeSupported === 'function'
+  ) {
+    return probes.some((mime) => MediaSource.isTypeSupported(mime))
+  }
+  const element = video.value
+  if (element && typeof element.canPlayType === 'function') {
+    return probes.some((mime) => element.canPlayType(mime) !== '')
+  }
+  return undefined
+}
+
+function hevcErrorMessage(theme: VideoTheme | undefined): {
+  zh: string
+  en: string
+} {
+  return theme?.id === 'birthday-video'
+    ? ERROR_MESSAGES.hevcUnsupported
+    : ERROR_MESSAGES.hevc4kUnsupported
+}
+
 function destroySource(): void {
   loadVersion += 1
   hls?.destroy()
   hls = undefined
+  clearBuffering()
+  clearClickToggleTimer()
   const element = video.value
   if (element) {
     element.pause()
@@ -192,11 +311,15 @@ function destroySource(): void {
     element.load()
   }
   autoplayAttempted = false
+  autoplayMutedFallback.value = false
+  suppressNextVideoClick = false
+  lastProgressPersistAt = 0
+  lastObservedPlaybackTime = -1
   progress.value = 0
   currentTime.value = 0
   duration.value = 0
   paused.value = true
-  errorMessage.value = ''
+  errorMessage.value = null
 }
 
 function clearControlsTimer(): void {
@@ -228,6 +351,20 @@ function revealControlsFromPointer(): void {
   revealControls()
 }
 
+function handleStageTouchStart(): void {
+  if (!controlsVisible.value) suppressNextVideoClick = true
+  revealControlsFromPointer()
+}
+
+function handleStagePointerDown(event: PointerEvent): void {
+  if (event.pointerType === 'touch') {
+    if (!controlsVisible.value) suppressNextVideoClick = true
+  } else {
+    suppressNextVideoClick = false
+  }
+  revealControlsFromPointer()
+}
+
 function revealControlsFromKeyboard(): void {
   keyboardFocusActive = true
   revealControls()
@@ -246,6 +383,7 @@ async function attemptAutoplay(): Promise<void> {
   const element = video.value
   if (!element || autoplayAttempted || !activeTheme.value) return
   autoplayAttempted = true
+  autoplayMutedFallback.value = false
   element.muted = false
   muted.value = false
   try {
@@ -255,14 +393,17 @@ async function attemptAutoplay(): Promise<void> {
     muted.value = true
     try {
       await element.play()
+      autoplayMutedFallback.value = true
     } catch {
       paused.value = true
+      autoplayMutedFallback.value = false
+      clearBuffering()
     }
   }
 }
 
 async function loadTheme(theme: VideoTheme | undefined): Promise<void> {
-  persistCurrentVideoProgress()
+  persistCurrentVideoProgress(true)
   if (loadedThemeId && theme?.id !== loadedThemeId) {
     void exitPlayerFullscreen()
   }
@@ -278,6 +419,7 @@ async function loadTheme(theme: VideoTheme | undefined): Promise<void> {
   }
   pushVideoHistoryState()
   scheduleControlsHide()
+  scheduleBufferingShow()
   await nextTick()
   const element = video.value
   if (!element || activeTheme.value !== theme) return
@@ -293,7 +435,8 @@ async function loadTheme(theme: VideoTheme | undefined): Promise<void> {
     const { default: HlsConstructor } = await import('hls.js/light')
     if (version !== loadVersion || !activeTheme.value) return
     if (!HlsConstructor.isSupported()) {
-      errorMessage.value = '当前浏览器不支持 HLS 视频播放'
+      clearBuffering()
+      errorMessage.value = ERROR_MESSAGES.hlsUnsupported
       return
     }
     const instance = new HlsConstructor({
@@ -307,15 +450,33 @@ async function loadTheme(theme: VideoTheme | undefined): Promise<void> {
     instance.on(
       HlsConstructor.Events.ERROR,
       (_event: Events, data: ErrorData) => {
-        if (version === loadVersion && data.fatal) {
-          errorMessage.value = '视频加载失败，请稍后重试'
+        if (version !== loadVersion) return
+        const isCodecError =
+          data.details ===
+            HlsConstructor.ErrorDetails.MANIFEST_INCOMPATIBLE_CODECS_ERROR ||
+          data.details === HlsConstructor.ErrorDetails.BUFFER_ADD_CODEC_ERROR ||
+          data.details ===
+            HlsConstructor.ErrorDetails.BUFFER_INCOMPATIBLE_CODECS_ERROR
+        if (!data.fatal && !isCodecError) return
+        clearBuffering()
+        if (
+          isCodecError ||
+          (data.type === HlsConstructor.ErrorTypes.MEDIA_ERROR &&
+            supportsThemeHevc(theme) === false)
+        ) {
+          errorMessage.value = hevcErrorMessage(theme)
+          instance.destroy()
+          if (hls === instance) hls = undefined
+          return
         }
+        errorMessage.value = ERROR_MESSAGES.loadFailed
       },
     )
     instance.loadSource(theme.playlist)
     instance.attachMedia(element)
   } catch {
-    errorMessage.value = '视频播放器加载失败'
+    clearBuffering()
+    errorMessage.value = ERROR_MESSAGES.playerLoadFailed
   }
 }
 
@@ -330,6 +491,56 @@ function syncPlayback(): void {
   paused.value = element.paused
   muted.value = element.muted
   volume.value = element.volume
+  if (!element.muted && element.volume > 0) {
+    autoplayMutedFallback.value = false
+  }
+}
+
+function handlePlay(): void {
+  syncPlayback()
+  const element = video.value
+  if (element && element.readyState >= 3) clearBuffering()
+}
+
+function handlePause(): void {
+  clearBuffering()
+  syncPlayback()
+  persistCurrentVideoProgress(true)
+}
+
+function handleCanPlay(): void {
+  clearBuffering()
+  void attemptAutoplay()
+}
+
+function handleWaiting(): void {
+  const element = video.value
+  if (!element || element.paused || element.readyState >= 3) return
+  scheduleBufferingShow()
+}
+
+function handleSeeking(): void {
+  const element = video.value
+  if (!element || element.readyState >= 3) return
+  scheduleBufferingShow()
+}
+
+function handleVideoError(): void {
+  const element = video.value
+  if (!activeTheme.value || !element || (!element.getAttribute('src') && !hls))
+    return
+  clearBuffering()
+  const code = element.error?.code
+  if (
+    (code === 3 || code === 4) &&
+    supportsThemeHevc(activeTheme.value) === false
+  ) {
+    errorMessage.value = hevcErrorMessage(activeTheme.value)
+    return
+  }
+  if (!errorMessage.value) {
+    errorMessage.value = ERROR_MESSAGES.loadFailed
+  }
 }
 
 function restoreVideoProgress(): void {
@@ -348,14 +559,26 @@ function restoreVideoProgress(): void {
 }
 
 function handleTimeUpdate(): void {
+  const element = video.value
+  if (element && Number.isFinite(element.currentTime)) {
+    const advanced =
+      lastObservedPlaybackTime >= 0 &&
+      Math.abs(element.currentTime - lastObservedPlaybackTime) > 0.01
+    lastObservedPlaybackTime = element.currentTime
+    if (advanced || (element.readyState >= 3 && !element.seeking)) {
+      clearBuffering()
+    }
+  }
   syncPlayback()
   persistCurrentVideoProgress()
 }
 
 function handleEnded(): void {
+  clearBuffering()
   const element = video.value
   if (!element) return
   element.currentTime = 0
+  persistCurrentVideoProgress(true)
   void element.play()
 }
 
@@ -368,6 +591,19 @@ function seek(ratio: number): void {
     Math.max(0, ratio) * element.duration,
   )
   syncPlayback()
+  persistCurrentVideoProgress(true)
+}
+
+function seekBy(deltaSeconds: number): void {
+  const element = video.value
+  if (!element || !Number.isFinite(element.duration) || element.duration <= 0)
+    return
+  element.currentTime = Math.min(
+    element.duration,
+    Math.max(0, element.currentTime + deltaSeconds),
+  )
+  syncPlayback()
+  persistCurrentVideoProgress(true)
 }
 
 function togglePlayback(): void {
@@ -377,11 +613,43 @@ function togglePlayback(): void {
   else element.pause()
 }
 
+function handleVideoClick(): void {
+  if (suppressNextVideoClick) {
+    suppressNextVideoClick = false
+    return
+  }
+  clearClickToggleTimer()
+  clickToggleTimer = window.setTimeout(() => {
+    clickToggleTimer = undefined
+    togglePlayback()
+  }, VIDEO_CLICK_TOGGLE_DELAY_MS)
+}
+
+function handleVideoDoubleClick(): void {
+  suppressNextVideoClick = false
+  clearClickToggleTimer()
+  void toggleFullscreen()
+}
+
 function toggleMute(): void {
   const element = video.value
   if (!element) return
   element.muted = !element.muted
+  if (!element.muted && element.volume === 0) {
+    element.volume = 1
+  }
   syncPlayback()
+}
+
+function unmuteFromHint(): void {
+  const element = video.value
+  if (!element) return
+  element.muted = false
+  if (element.volume === 0) element.volume = 1
+  autoplayMutedFallback.value = false
+  if (element.paused) void element.play()
+  syncPlayback()
+  revealControls()
 }
 
 function changeVolume(event: Event): void {
@@ -390,6 +658,93 @@ function changeVolume(event: Event): void {
   element.volume = Number((event.currentTarget as HTMLInputElement).value)
   if (element.volume > 0) element.muted = false
   syncPlayback()
+}
+
+function isTextEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) return false
+  if (target.isContentEditable) return true
+  if (target.tagName === 'TEXTAREA' || target.tagName === 'SELECT') return true
+  if (target instanceof HTMLInputElement) {
+    return ![
+      'range',
+      'button',
+      'checkbox',
+      'radio',
+      'submit',
+      'reset',
+    ].includes(target.type.toLowerCase())
+  }
+  return false
+}
+
+function isKeyboardFocusedButton(target: EventTarget | null): boolean {
+  if (!keyboardFocusActive || !(target instanceof HTMLElement)) return false
+  return Boolean(
+    target.closest('button, a, input:not([type="range"]), select, textarea'),
+  )
+}
+
+function listenForVideoShortcuts(): () => void {
+  function handleKeyDown(event: KeyboardEvent): void {
+    if (
+      !activeTheme.value ||
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      Popups.isOpen() ||
+      ImgViewer.isOpen()
+    ) {
+      return
+    }
+    if (isTextEntryTarget(event.target)) return
+
+    if (event.code === 'Space' || event.key === ' ') {
+      if (isKeyboardFocusedButton(event.target)) return
+      event.preventDefault()
+      if (event.repeat) return
+      revealControlsFromKeyboard()
+      togglePlayback()
+      return
+    }
+
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      if (
+        event.target instanceof HTMLElement &&
+        event.target.closest('.videoVolume')
+      ) {
+        return
+      }
+      event.preventDefault()
+      revealControlsFromKeyboard()
+      seekBy(
+        event.key === 'ArrowLeft'
+          ? -VIDEO_SEEK_STEP_SECONDS
+          : VIDEO_SEEK_STEP_SECONDS,
+      )
+      return
+    }
+
+    const lowerKey = event.key.toLowerCase()
+    if (lowerKey === 'f') {
+      if (event.repeat) return
+      event.preventDefault()
+      void toggleFullscreen()
+      return
+    }
+
+    if (lowerKey === 'm') {
+      if (event.repeat) return
+      event.preventDefault()
+      revealControlsFromKeyboard()
+      toggleMute()
+    }
+  }
+
+  document.addEventListener('keydown', handleKeyDown)
+  return () => {
+    document.removeEventListener('keydown', handleKeyDown)
+  }
 }
 
 // Listen outside the stage too, so a swipe can start in the video margins.
@@ -404,7 +759,9 @@ function listenForVideoSwipes(): () => void {
       return
     if (
       event.target instanceof Element &&
-      event.target.closest('.videoPlayerControls, #header, .siteLegalLinks')
+      event.target.closest(
+        '.videoPlayerControls, .videoUnmuteHint, #header, .siteLegalLinks',
+      )
     )
       return
     start = event.touches[0]
@@ -454,30 +811,35 @@ function handleNativeFullscreenChange(): void {
     desktopFullscreenActive.value = true
   }
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 function handleWebkitFullscreenStart(): void {
   mobileFullscreenKind = 'webkit'
   mobileNativeFullscreenActive.value = true
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 function handleWebkitFullscreenEnd(): void {
   mobileFullscreenKind = undefined
   mobileNativeFullscreenActive.value = false
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 function handleX5FullscreenStart(): void {
   mobileFullscreenKind = 'standard'
   mobileNativeFullscreenActive.value = true
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 function handleX5FullscreenEnd(): void {
   mobileFullscreenKind = undefined
   mobileNativeFullscreenActive.value = false
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 async function exitPlayerFullscreen(): Promise<void> {
@@ -508,6 +870,7 @@ async function exitPlayerFullscreen(): Promise<void> {
   mobileNativeFullscreenActive.value = false
   desktopFullscreenActive.value = false
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 async function toggleFullscreen(): Promise<void> {
@@ -574,6 +937,7 @@ async function toggleFullscreen(): Promise<void> {
   // 3. Fallback: CSS fullscreen if native Fullscreen API is unavailable or rejected
   desktopFullscreenActive.value = true
   syncBodyMode()
+  if (!isVideoActuallyBuffering()) clearBuffering()
 }
 
 // Release the old video before Vue removes it. loadTheme waits for the
@@ -581,7 +945,14 @@ async function toggleFullscreen(): Promise<void> {
 watch(
   activeTheme,
   (theme, _, onCleanup) => {
-    if (theme) onCleanup(listenForVideoSwipes())
+    if (theme) {
+      const stopSwipes = listenForVideoSwipes()
+      const stopShortcuts = listenForVideoShortcuts()
+      onCleanup(() => {
+        stopSwipes()
+        stopShortcuts()
+      })
+    }
     void loadTheme(theme)
   },
   { flush: 'sync' },
@@ -593,7 +964,7 @@ onMounted(() => {
     handleNativeFullscreenChange,
   )
   window.addEventListener('popstate', handlePopState)
-  window.addEventListener('pagehide', persistCurrentVideoProgress)
+  window.addEventListener('pagehide', handlePageHide)
   syncBodyMode()
 })
 
@@ -604,9 +975,9 @@ onBeforeUnmount(() => {
     handleNativeFullscreenChange,
   )
   window.removeEventListener('popstate', handlePopState)
-  window.removeEventListener('pagehide', persistCurrentVideoProgress)
+  window.removeEventListener('pagehide', handlePageHide)
   clearVideoHistoryState()
-  persistCurrentVideoProgress()
+  persistCurrentVideoProgress(true)
   clearControlsTimer()
   destroySource()
   void exitPlayerFullscreen()
@@ -630,8 +1001,8 @@ onBeforeUnmount(() => {
     }"
     :aria-label="activeTheme.title.zh"
     @pointermove="revealControlsFromPointer"
-    @pointerdown="revealControlsFromPointer"
-    @touchstart.passive="revealControlsFromPointer"
+    @pointerdown="handleStagePointerDown"
+    @touchstart.passive="handleStageTouchStart"
     @keydown.capture="revealControlsFromKeyboard"
     @focusin="revealControls"
     @focusout="handleFocusOut"
@@ -652,21 +1023,50 @@ onBeforeUnmount(() => {
       controlslist="nodownload nofullscreen noremoteplayback"
       preload="metadata"
       loop
-      @play="syncPlayback"
-      @pause="syncPlayback"
+      @click="handleVideoClick"
+      @dblclick.prevent="handleVideoDoubleClick"
+      @play="handlePlay"
+      @playing="clearBuffering"
+      @pause="handlePause"
+      @waiting="handleWaiting"
+      @seeking="handleSeeking"
+      @seeked="clearBuffering"
+      @loadeddata="clearBuffering"
+      @canplaythrough="clearBuffering"
       @timeupdate="handleTimeUpdate"
       @durationchange="syncPlayback"
       @loadedmetadata="restoreVideoProgress"
       @volumechange="syncPlayback"
-      @canplay="attemptAutoplay"
+      @canplay="handleCanPlay"
       @ended="handleEnded"
+      @error="handleVideoError"
       @webkitbeginfullscreen="handleWebkitFullscreenStart"
       @webkitendfullscreen="handleWebkitFullscreenEnd"
       @x5videoenterfullscreen="handleX5FullscreenStart"
       @x5videoexitfullscreen="handleX5FullscreenEnd"
     ></video>
+    <button
+      v-if="autoplayMutedFallback && muted && !errorMessage"
+      type="button"
+      class="videoUnmuteHint"
+      @click.stop="unmuteFromHint"
+    >
+      <span class="ui zh">已静音 · 点击开启声音</span
+      ><span class="ui en">Muted · Click to unmute</span>
+    </button>
+    <div
+      v-if="buffering && !errorMessage"
+      class="videoBufferingIndicator"
+      role="status"
+      aria-label="视频缓冲中"
+    >
+      <span class="videoBufferingSpinner" aria-hidden="true"></span>
+    </div>
     <div class="videoPlayerControls" aria-label="视频控制栏">
-      <p v-if="errorMessage" class="videoPlayerError">{{ errorMessage }}</p>
+      <p v-if="errorMessage" class="videoPlayerError">
+        <span class="ui zh">{{ errorMessage.zh }}</span
+        ><span class="ui en">{{ errorMessage.en }}</span>
+      </p>
       <div class="videoTimeline">
         <ProgressSlider
           v-model="progress"
@@ -823,6 +1223,66 @@ button {
   text-align: center;
 }
 
+.videoUnmuteHint {
+  position: absolute;
+  z-index: 2;
+  top: 0.85rem;
+  left: 0.85rem;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.42rem 0.85rem;
+  border: 1px solid rgba(255, 213, 231, 0.48);
+  border-radius: 999px;
+  color: #fff;
+  background: rgba(13, 8, 17, 0.76);
+  backdrop-filter: blur(0.5rem);
+  font-size: 0.82rem;
+  box-shadow: 0 0.25rem 0.85rem rgba(0, 0, 0, 0.28);
+  transition:
+    background-color 0.15s ease,
+    transform 0.15s ease;
+}
+
+.videoUnmuteHint:hover {
+  background: rgba(25, 15, 32, 0.88);
+}
+
+.videoUnmuteHint:active {
+  transform: scale(0.97);
+}
+
+.videoBufferingIndicator {
+  position: absolute;
+  z-index: 2;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 3rem;
+  height: 3rem;
+  border-radius: 50%;
+  background: rgba(13, 8, 17, 0.56);
+  backdrop-filter: blur(0.35rem);
+  pointer-events: none;
+}
+
+.videoBufferingSpinner {
+  width: 1.55rem;
+  height: 1.55rem;
+  border: 0.18rem solid rgba(255, 255, 255, 0.28);
+  border-top-color: #ffd5e7;
+  border-radius: 50%;
+  animation: video-spin 0.8s linear infinite;
+}
+
+@keyframes video-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 @media (max-width: 720px) {
   #videoPlayerLayer {
     width: min(calc(100vw - 0.75rem), calc((100vh - 0.75rem) * 16 / 9));
@@ -862,6 +1322,13 @@ button {
 
   button {
     padding: 0.4rem 0.65rem;
+  }
+
+  .videoUnmuteHint {
+    top: 0.55rem;
+    left: 0.55rem;
+    padding: 0.36rem 0.72rem;
+    font-size: 0.76rem;
   }
 }
 </style>
